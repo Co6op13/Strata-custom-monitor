@@ -3,28 +3,59 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>strata-monitor</title>
+<title>Strata Monitor</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header>
-  <div class="title">strata<span class="accent">-monitor</span></div>
-  <div class="meta">
-    <span id="server-state" class="badge">…</span>
-    <span id="db-state" class="badge">DB …</span>
-    <span id="updated" class="badge">—</span>
+<header id="topbar">
+  <div class="brand">Strata&nbsp;Monitor<span class="dim"> / GPU &amp; LLM · llm@0.231</span></div>
+  <div class="status">
+    <span class="pill" id="pill-app">…</span>
+    <span class="pill" id="pill-db">DB …</span>
+    <span class="pill" id="pill-strata">Strata …</span>
+    <span class="pill mono" id="pill-updated">—</span>
   </div>
 </header>
 
 <main>
-  <section class="cards" id="cards"></section>
+  <section class="block" id="sec-gpu">
+    <h2>GPU <span class="src" id="gpu-src"></span></h2>
+    <div class="cards" id="gpu-cards"></div>
+  </section>
 
-  <section class="panel">
-    <div class="panel-head">
-      <h2>VRAM &amp; GPU Load</h2>
-      <span class="hint">драйвер (sysfs) · Strata</span>
+  <section class="block llm" id="sec-llm">
+    <h2>LLM Performance <span class="src">Strata /api/monitor</span></h2>
+    <div class="llm-grid">
+      <div class="stat" id="stat-prefill"></div>
+      <div class="stat" id="stat-output"></div>
+      <div class="engine" id="llm-engine"></div>
     </div>
-    <canvas id="chart" height="260"></canvas>
+  </section>
+
+  <section class="block" id="sec-charts">
+    <h2>Charts <span class="src">история из SQLite + live 1 Гц</span></h2>
+    <div class="charts">
+      <div class="panel chart-panel wide">
+        <div class="panel-head"><h3>GPU VRAM</h3><span class="readout mono" id="ro-vram"></span></div>
+        <canvas id="ch-vram"></canvas>
+        <div class="legend" id="lg-vram"></div>
+      </div>
+      <div class="panel chart-panel">
+        <div class="panel-head"><h3>GPU Load</h3><span class="readout mono" id="ro-load"></span></div>
+        <canvas id="ch-load"></canvas>
+        <div class="legend" id="lg-load"></div>
+      </div>
+      <div class="panel chart-panel wide">
+        <div class="panel-head"><h3>System Memory</h3><span class="readout mono" id="ro-mem"></span></div>
+        <canvas id="ch-mem"></canvas>
+        <div class="legend" id="lg-mem"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="block" id="sec-system">
+    <h2>System</h2>
+    <div class="sysrow" id="sys-row"></div>
   </section>
 </main>
 

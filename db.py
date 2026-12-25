@@ -52,17 +52,24 @@ class DB:
             self._buf.append(row)
 
     def flush(self):
-        """Пакетный COMMIT раз в ~10 с."""
+        """Пакетный COMMIT раз в ~10 с. Ошибка COMMIT не теряет буфер."""
         with self.lock:
             if not self._buf or time.time() - self._last_flush < 10:
                 return
             cols = list(self._buf[0].keys())
-            self.conn.executemany(
-                "INSERT INTO telemetry (%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
-                [tuple(r[c] for c in cols) for r in self._buf])
-            self._buf.clear()
+            try:
+                self.conn.executemany(
+                    "INSERT INTO telemetry (%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
+                    [tuple(r[c] for c in cols) for r in self._buf])
+                self.conn.commit()
+                self._buf.clear()
+            except sqlite3.Error as e:
+                # буфер сохраняем, повторим на следующем flush
+                try:
+                    self.add_event("db_flush_error", str(e))
+                except sqlite3.Error:
+                    pass
             self._last_flush = time.time()
-            self.conn.commit()
 
     def flush_now(self):
         with self.lock:
@@ -107,9 +114,10 @@ class DB:
 
     def history(self, since_ts, limit=20000):
         with self.lock:
-            cur = self.conn.execute("SELECT * FROM telemetry WHERE ts>=? ORDER BY ts", (since_ts,))
+            cur = self.conn.execute(
+                "SELECT * FROM telemetry WHERE ts>=? ORDER BY ts LIMIT ?", (since_ts, limit))
             cols = [d[0] for d in cur.description]
-            return [dict(zip(cols, r)) for r in cur.fetchall()][:limit]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     def latest(self):
         with self.lock:

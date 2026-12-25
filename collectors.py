@@ -136,8 +136,8 @@ def read_cpu(prev):
         d_idle = cur[0] - prev[0]
         d_total = cur[1] - prev[1]
         load = round(100.0 * (d_total - d_idle) / d_total, 1) if d_total > 0 else None
-    # частота: cpuinfo_cur_freq, иначе /proc/cpuinfo MHz
-    freqs = [read_num(p) for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_cur_freq")]
+    # частота: cpuinfo_cur_freq (kHz -> MHz), иначе /proc/cpuinfo MHz
+    freqs = [read_num(p, 0.001) for p in glob.glob("/sys/devices/system/cpu/cpu*/cpufreq/cpuinfo_cur_freq")]
     freqs = [f for f in freqs if f]
     cpu_freq_mhz = round(sum(freqs) / len(freqs)) if freqs else None
     if cpu_freq_mhz is None:

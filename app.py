@@ -17,50 +17,69 @@ STATE = {
     "gpus": [],            # список снимков GPU (driver)
     "gpu_names": [],
     "cpu": {}, "mem": {}, "disk": {}, "net": {}, "uptime": None, "disk_free": {},
-    "strata": None, "strata_configs": [],
+    "strata": None, "strata_configs": [], "strata_last_ts": 0, "strata_ok": False,
     "started": time.time(),
     "last_tick": 0, "errors": [],
 }
 PREV = {}
 
 
-def tick():
-    """Один цикл сбора: 1 Hz."""
-    now = time.time()
-    try:
-        STATE["gpus"] = [collectors.read_gpu(g) for g in collectors.find_gpus()]
-        STATE["gpu_names"] = [g["name"] or g["card"] for g in STATE["gpus"]]
-        cpu, cpu_prev = collectors.read_cpu(PREV.get("cpu"))
-        PREV["cpu"] = cpu_prev
-        STATE["cpu"] = cpu
-        STATE["mem"] = collectors.read_mem()
-        io, disk_prev = collectors.read_disk(PREV.get("disk"))
-        PREV["disk"] = disk_prev
-        STATE["disk"] = io
-        net, net_prev = collectors.read_net(PREV.get("net"))
-        PREV["net"] = net_prev
-        STATE["net"] = net
-        STATE["uptime"] = collectors.read_uptime()
-        STATE["disk_free"] = collectors.read_disk_free()
-    except Exception as e:
-        STATE["errors"].append(("collector", str(e), now))
-        STATE["errors"] = STATE["errors"][-20:]
-
-    # Strata каждые 2 s
-    if now - STATE.get("last_strata", 0) >= 2:
-        STATE["last_strata"] = now
+def strata_loop():
+    """Отдельный поток: опрос Strata каждые 2 с, тайм-аут не блокирует системный сбор."""
+    while True:
         s = collectors.read_strata()
+        now = time.time()
+        prev_ok = STATE["strata_ok"]
         prev_engine = (STATE["strata"] or {}).get("engine", {}).get("status")
         if s is None:
-            if prev_engine is not None or not STATE["strata"]:
-                DB.add_event("strata_unavailable", "Strata /api/monitor недоступен")
             STATE["strata"] = None
+            STATE["strata_ok"] = False
+            if prev_ok:  # событие только на переходе ok -> fail
+                DB.add_event("strata_unavailable", "Strata /api/monitor недоступен")
         else:
             STATE["strata"] = s
+            STATE["strata_ok"] = True
+            STATE["strata_last_ts"] = now
+            if not prev_ok:
+                DB.add_event("strata_available", "Strata /api/monitor снова доступен")
             eng = s.get("engine", {}).get("status")
             if eng != prev_engine and prev_engine is not None:
                 DB.add_event("engine_status", "%s -> %s" % (prev_engine, eng))
+        time.sleep(2)
 
+
+def _safe(fn, *a):
+    """Ошибка одного источника не прерывает остальные."""
+    try:
+        return fn(*a)
+    except Exception as e:
+        STATE["errors"].append((fn.__name__, str(e), time.time()))
+        STATE["errors"] = STATE["errors"][-20:]
+        return None
+
+
+def tick():
+    """Системный цикл сбора: 1 Гц, без Strata."""
+    now = time.time()
+    STATE["gpus"] = _safe(lambda: [collectors.read_gpu(g) for g in collectors.find_gpus()]) or STATE["gpus"]
+    STATE["gpu_names"] = [g["name"] or g["card"] for g in STATE["gpus"]]
+    cpu = _safe(collectors.read_cpu, PREV.get("cpu"))
+    if cpu:
+        STATE["cpu"] = cpu[0]
+        PREV["cpu"] = cpu[1]
+    STATE["mem"] = _safe(collectors.read_mem) or STATE["mem"]
+    io = _safe(collectors.read_disk, PREV.get("disk"))
+    if io:
+        STATE["disk"] = io[0]
+        PREV["disk"] = io[1]
+    net = _safe(collectors.read_net, PREV.get("net"))
+    if net:
+        STATE["net"] = net[0]
+        PREV["net"] = net[1]
+    STATE["uptime"] = _safe(collectors.read_uptime) or STATE["uptime"]
+    STATE["disk_free"] = _safe(collectors.read_disk_free) or STATE["disk_free"]
+
+    s = STATE["strata"] or {}
     # строка телеметрии (итерация 1: GPU driver + CPU/RAM)
     g = STATE["gpus"][0] if STATE["gpus"] else {}
     s = STATE["strata"] or {}
@@ -110,16 +129,21 @@ def current_payload():
         "cpu": STATE["cpu"], "mem": STATE["mem"], "disk": STATE["disk"],
         "net": STATE["net"], "uptime": STATE["uptime"], "disk_free": STATE["disk_free"],
         "strata": {
-            "ok": s is not None,
+            "ok": STATE["strata_ok"],
+            "last_ts": STATE["strata_last_ts"],
+            "stale": STATE["strata_ok"] and time.time() - STATE["strata_last_ts"] > 10,
             "phase": (s or {}).get("phase"),
             "output_tps": (s or {}).get("output_tps"),
             "prompt_tps": (s or {}).get("prompt_tps"),
             "engine_status": ((s or {}).get("engine") or {}).get("status"),
+            "queue": (s or {}).get("queue"),
+            "ctx_used": (s or {}).get("ctx_used"),
+            "ctx_max": (s or {}).get("ctx_max"),
             "mem_used_gb": sg.get("mem_used_gb"),
             "load_pct": sg.get("load_pct"),
             "pcie_gen": sg.get("pcie_gen"), "pcie_width": sg.get("pcie_width"),
             "source": sg.get("source"),
-        } if True else None,
+        },
         "errors": STATE["errors"][-5:],
         "db_rows": None,
     }
@@ -146,14 +170,15 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/history":
             q = parse_qs(u.query)
             rng = int(q.get("range", ["300"])[0])
-            rows = DB.history(int(time.time()) - rng)
+            limit = int(q.get("limit", ["20000"])[0])
+            rows = DB.history(int(time.time()) - rng, limit)
             return self._send(200, rows)
         if u.path == "/api/health":
             return self._send(200, {"ok": True, "uptime": time.time() - STATE["started"],
                                     "db_rows": DB.count(), "strata": STATE["strata"] is not None})
         if u.path == "/":
             return self._file("static/index.html", "text/html; charset=utf-8")
-        p = os.path.normpath(u.path.lstrip("/"))
+        p = os.path.normpath(u.path.lstrip("/")).replace("\\", "/")
         if p.startswith("static/") and ".." not in p:
             ext = {"html": "text/html", "js": "text/javascript", "css": "text/css"}.get(p.rsplit(".", 1)[-1], "text/plain")
             return self._file(os.path.join(BASE, p), ext + "; charset=utf-8")
@@ -170,6 +195,7 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(os.environ.get("MONITOR_PORT", "8792"))
     DB.set_meta("started", int(time.time()))
+    threading.Thread(target=strata_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)
     print("strata-monitor listening on :%d" % port, flush=True)
