@@ -4,61 +4,42 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Strata Monitor</title>
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=9">
 </head>
 <body>
 <header id="topbar">
-  <div class="brand">Strata&nbsp;Monitor<span class="dim"> / GPU &amp; LLM · llm@0.231</span></div>
+  <div class="brand">Strata&nbsp;Monitor<span class="dim"> / llm@0.231</span></div>
+  <div class="ranges" id="ranges">
+    <button data-range="900">15m</button>
+    <button data-range="1800">30m</button>
+    <button data-range="3600" class="on">1h</button>
+    <button data-range="10800">3h</button>
+    <button data-range="21600">6h</button>
+    <button data-range="86400">24h</button>
+    <button data-range="604800">7d</button>
+  </div>
   <div class="status">
     <span class="pill" id="pill-app">…</span>
-    <span class="pill" id="pill-db">DB …</span>
     <span class="pill" id="pill-strata">Strata …</span>
     <span class="pill mono" id="pill-updated">—</span>
   </div>
 </header>
 
 <main>
-  <section class="block" id="sec-gpu">
-    <h2>GPU <span class="src" id="gpu-src"></span></h2>
-    <div class="cards" id="gpu-cards"></div>
+  <section class="row6" id="cards"></section>
+
+  <section class="grid6">
+    <div class="panel"><div class="panel-head"><h3>Decode / Prefill (tok/s)</h3><span class="readout mono" id="ro-tps"></span></div><canvas id="ch-tps"></canvas><div class="legend" id="lg-tps"></div></div>
+    <div class="panel"><div class="panel-head"><h3>Load</h3><span class="readout mono" id="ro-load"></span></div><canvas id="ch-load"></canvas><div class="legend" id="lg-load"></div></div>
+    <div class="panel"><div class="panel-head"><h3>Power</h3><span class="readout mono" id="ro-pwr"></span></div><canvas id="ch-pwr"></canvas><div class="legend" id="lg-pwr"></div></div>
+    <div class="panel"><div class="panel-head"><h3>Temp</h3><span class="readout mono" id="ro-temp"></span></div><canvas id="ch-temp"></canvas><div class="legend" id="lg-temp"></div></div>
+    <div class="panel"><div class="panel-head"><h3>VRAM</h3><span class="readout mono" id="ro-vram"></span></div><canvas id="ch-vram"></canvas><div class="legend" id="lg-vram"></div></div>
+    <div class="panel"><div class="panel-head"><h3>RAM</h3><span class="readout mono" id="ro-mem"></span></div><canvas id="ch-mem"></canvas><div class="legend" id="lg-mem"></div></div>
   </section>
 
-  <section class="block llm" id="sec-llm">
-    <h2>LLM Performance <span class="src">Strata /api/monitor</span></h2>
-    <div class="llm-grid">
-      <div class="stat" id="stat-prefill"></div>
-      <div class="stat" id="stat-output"></div>
-      <div class="engine" id="llm-engine"></div>
-    </div>
-  </section>
-
-  <section class="block" id="sec-charts">
-    <h2>Charts <span class="src">история из SQLite + live 1 Гц</span></h2>
-    <div class="charts">
-      <div class="panel chart-panel wide">
-        <div class="panel-head"><h3>GPU VRAM</h3><span class="readout mono" id="ro-vram"></span></div>
-        <canvas id="ch-vram"></canvas>
-        <div class="legend" id="lg-vram"></div>
-      </div>
-      <div class="panel chart-panel">
-        <div class="panel-head"><h3>GPU Load</h3><span class="readout mono" id="ro-load"></span></div>
-        <canvas id="ch-load"></canvas>
-        <div class="legend" id="lg-load"></div>
-      </div>
-      <div class="panel chart-panel wide">
-        <div class="panel-head"><h3>System Memory</h3><span class="readout mono" id="ro-mem"></span></div>
-        <canvas id="ch-mem"></canvas>
-        <div class="legend" id="lg-mem"></div>
-      </div>
-    </div>
-  </section>
-
-  <section class="block" id="sec-system">
-    <h2>System</h2>
-    <div class="sysrow" id="sys-row"></div>
-  </section>
+  <section class="sysrow" id="sys-row"></section>
 </main>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=13"></script>
 </body>
 </html>

@@ -1,134 +1,191 @@
-// Strata Monitor — Overview. Live 1 Гц + начальная история из SQLite.
-// Единицы: VRAM driver/Strata в GiB (стримит байты -> /2^30; Strata memoryUsedGb уже GiB),
-// RAM в GiB, load в % (шкала 0-100 фиксирована).
+// Strata Monitor — компактная консоль. Live 1 Гц + история по выбранному диапазону.
+// Единицы: VRAM bytes->GiB (/2^30), Strata memoryUsedGb уже GiB, load/%, RAM GiB.
 const $ = id => document.getElementById(id);
 const fmt = (v, d = 1) => (v == null || Number.isNaN(v)) ? "N/A" : Number(v).toFixed(d);
 const GIB = 2 ** 30;
+const MAX_POINTS = 900;
+let busy = false; let seedLen = -1;
+let rangeSec = parseInt(new URLSearchParams(location.search).get("range") || "3600", 10) || 3600;
 
-const HIST = { t: [], vramD: [], vramS: [], loadD: [], loadS: [], ramU: [], ramT: [] };
-const MAX_POINTS = 1200;
-let busy = false;          // защита от наложения параллельных запросов
-let seeded = false;
+const H = { t: [], loadD: [], loadS: [], cpu: [], pwr: [], temp: [], cpuT: [],
+            vramD: [], vramS: [], ramU: [], ramT: [], cpuPwr: [] };
+const TPS = { t: [], o: [], p: [] };  // decode/prefill скорость: история запросов + live-точки
 
-function pushPoint(t, p) {
-  HIST.t.push(t);
-  HIST.vramD.push(p.vramD); HIST.vramS.push(p.vramS);
-  HIST.loadD.push(p.loadD); HIST.loadS.push(p.loadS);
-  HIST.ramU.push(p.ramU); HIST.ramT.push(p.ramT);
-  for (const k of Object.keys(HIST)) if (HIST[k].length > MAX_POINTS) HIST[k].shift();
+function push(t, p) {
+  for (const k of Object.keys(H)) {
+    H[k].push(k === "t" ? t : p[k]);
+    if (H[k].length > MAX_POINTS) H[k].shift();
+  }
 }
 
-function pointFromCurrent(d) {
+function fromCurrent(d) {
   const g = (d.gpus && d.gpus[0]) || {};
   const s = d.strata || {};
   return {
-    t: d.ts,
-    vramD: g.vram_used != null ? g.vram_used / GIB : null,
-    vramS: s.mem_used_gb != null ? s.mem_used_gb : null,   // Strata отдаёт GiB
-    loadD: g.gpu_busy_pct,
-    loadS: s.load_pct,
+    loadD: g.gpu_busy_pct, loadS: s.load_pct, cpu: (d.cpu || {}).load_pct,
+    pwr: g.power_w,
+    temp: g.temp_c, cpuT: (d.cpu || {}).temp_c, cpuPwr: (d.rapl || {}).cpu_power_w, vramD: g.vram_used != null ? g.vram_used / GIB : null,
+    vramS: s.mem_used_gb != null ? s.mem_used_gb : null,
     ramU: (d.mem || {}).ram_used, ramT: (d.mem || {}).ram_total,
   };
 }
 
-async function seedHistory() {
+const COL = { driver: "#3ed0c4", strata: "#6fa8ff", amber: "#e7b455", dim: "#243147" };
+
+const CHARTS = [
+  { id: "load", keys: [["loadD", COL.driver], ["loadS", COL.strata], ["cpu", COL.amber]],
+    legend: [["GPU driver", COL.driver], ["GPU Strata", COL.strata], ["CPU", COL.amber]],
+    fixed: [0, 100], yFmt: v => fmt(v, 0) + "%" },
+  { id: "pwr", keys: [["pwr", COL.amber], ["cpuPwr", COL.strata]],
+    legend: [["GPU board W", COL.amber], ["CPU pkg W", COL.strata]], minSpan: 20, yFmt: v => fmt(v, 0) + " W" },
+  { id: "tps", special: "tps",
+    legend: [["Output (decode)", COL.driver], ["Prefill", COL.strata]], minSpan: 10, yFmt: v => fmt(v, 0) },
+  { id: "temp", keys: [["temp", COL.amber], ["cpuT", COL.strata]],
+    legend: [["GPU °C", COL.amber], ["CPU °C", COL.strata]], minSpan: 10, yFmt: v => fmt(v, 0) + "°" },
+  { id: "vram", keys: [["vramD", COL.driver], ["vramS", COL.strata]],
+    legend: [["driver", COL.driver], ["Strata", COL.strata]], minSpan: 1, yFmt: v => fmt(v, 1) + " GiB" },
+  { id: "mem", keys: [["ramU", COL.strata], ["ramT", COL.dim]],
+    legend: [["used", COL.strata], ["total", COL.dim]], minSpan: 2, yFmt: v => fmt(v, 1) + " GiB" },
+];
+
+async function seed(rangeSec) {
+  for (const k of Object.keys(H)) H[k].length = 0;
+  for (const k of Object.keys(TPS)) TPS[k].length = 0;
+  let rows = [];
   try {
-    const rows = await (await fetch("/api/history?range=3600&limit=20000")).json();
-    if (!rows.length) { seeded = true; return; }
+    rows = await (await fetch(`/api/history?range=${rangeSec}&limit=20000`)).json();
+    seedLen = rows.length;
+  } catch (e) { /* история недоступна */ }
+  if (rows.length) {
     const stride = Math.max(1, Math.floor(rows.length / MAX_POINTS));
     for (let i = 0; i < rows.length; i += stride) {
       const r = rows[i];
-      pushPoint(r.ts, {
-        t: r.ts,
+      push(r.ts, {
+        loadD: r.gpu_load_driver, loadS: r.gpu_load_strata, cpu: r.cpu_load,
+        pwr: r.gpu_power,
+        temp: r.gpu_temp, cpuT: r.cpu_temp, cpuPwr: r.cpu_power_w,
         vramD: r.vram_used_driver != null ? r.vram_used_driver / GIB : null,
         vramS: r.vram_used_strata != null ? r.vram_used_strata / GIB : null,
-        loadD: r.gpu_load_driver, loadS: r.gpu_load_strata,
         ramU: r.ram_used, ramT: r.ram_total,
       });
     }
-  } catch (e) { /* история недоступна — живём на live-данных */ }
-  seeded = true;
+  }
+  // TPS: непрерывная серия — активные секунды реальные, простои нули (линия не рвётся)
+  const ents = [];
+  try {
+    const reqs = await (await fetch(`/api/requests?range=${rangeSec}`)).json();
+    for (const r of reqs) ents.push([r.ts, r.tps, r.prompt_tps]);
+  } catch (e) { /* requests недоступны */ }
+  const idleStride = Math.max(1, Math.floor(rows.length / MAX_POINTS));
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
+    const o = r.output_tps, p = r.prompt_tps;
+    if ((o != null && o > 0) || (p != null && p > 0)) ents.push([r.ts, o, p]);
+    else if (i % idleStride === 0) ents.push([r.ts, 0, 0]);
+  }
+  ents.sort((a, b) => a[0] - b[0]);
+  for (const [t, o, p] of ents) { TPS.t.push(t); TPS.o.push(o); TPS.p.push(p); }
+  drawAll();
 }
 
 // ---------- отрисовка ----------
-function setupCanvas(cv, cssH) {
-  const W = cv.clientWidth || 600;
-  cv.width = Math.round(W * devicePixelRatio);
-  cv.height = Math.round(cssH * devicePixelRatio);
-  const ctx = cv.getContext("2d");
-  ctx.setTransform(devicePixelRatio, 0, 0, devicePixelRatio, 0, 0);
-  ctx.clearRect(0, 0, W, cssH);
-  return { ctx, W, H: cssH };
-}
-
-function frame(ctx, W, H, pad, yMin, yMax, yFmt) {
-  const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
-  const span = Math.max(yMax - yMin, 1e-9);
-  const Y = v => pad.t + ih - ((v - yMin) / span) * ih;
-  ctx.strokeStyle = "#243147"; ctx.fillStyle = "#8291a8";
-  ctx.font = "11px monospace"; ctx.lineWidth = 1;
-  for (let i = 0; i <= 3; i++) {
-    const y = pad.t + ih * i / 3;
-    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
-    ctx.fillText(yFmt(yMax - span * i / 3), 4, y + 4);
-  }
-  const tMin = HIST.t[0] || 0, tMax = HIST.t[HIST.t.length - 1] || 1;
-  const X = t => pad.l + (t - tMin) / Math.max(tMax - tMin, 1) * iw;
-  if (HIST.t.length > 1) {
-    ctx.fillText(new Date(tMax * 1000).toLocaleTimeString(), W - pad.r - 62, H - 5);
-    ctx.fillText(new Date(tMin * 1000).toLocaleTimeString(), pad.l + 2, H - 5);
-  }
-  return { X, Y, tMin, tMax };
-}
-
-function series(ctx, fr, arr, color, width) {
-  ctx.strokeStyle = color; ctx.lineWidth = width || 1.6; ctx.beginPath();
-  let started = false;
-  for (let i = 0; i < arr.length; i++) {
-    const v = arr[i];
-    if (v == null) { started = false; continue; }
-    const x = fr.X(HIST.t[i]), y = fr.Y(v);
-    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
-  }
-  ctx.stroke();
-}
-
-// авто-шкала: минимальный размах + выравнивание, чтобы постоянная линия не липла к краю
-function autoScale(arr, minSpan, padFrac = 0.08) {
-  const vals = arr.filter(v => v != null);
-  if (!vals.length) return [0, 1];
+function drawTps(cv, def) {
+  const { ctx, W, h } = setup(cv, 96);
+  ctx.fillStyle = "#8291a8"; ctx.font = "11px monospace";
+  if (!TPS.t.length) { ctx.fillText("нет запросов в диапазоне", 8, h / 2); return; }
+  const vals = TPS.o.concat(TPS.p).filter(v => v != null);
   let lo = Math.min(...vals), hi = Math.max(...vals);
-  if (hi - lo < minSpan) { const c = (lo + hi) / 2; lo = c - minSpan / 2; hi = c + minSpan / 2; }
-  const pad = (hi - lo) * padFrac;
-  return [lo - pad, hi + pad];
+  if (hi - lo < def.minSpan) { const c = (lo + hi) / 2; lo = c - def.minSpan / 2; hi = c + def.minSpan / 2; }
+  const pad = (hi - lo) * 0.1; lo -= pad; hi += pad;
+  lo = Math.max(lo, 0);
+  const span = hi - lo || 1;
+  const padL = { l: 34, r: 8, t: 6, b: 14 };
+  const ih = h - padL.t - padL.b, iw = W - padL.l - padL.r;
+  const Y = v => padL.t + ih - ((v - lo) / span) * ih;
+  const tMin = TPS.t[0], tMax = TPS.t[TPS.t.length - 1];
+  const X = t => padL.l + (t - tMin) / Math.max(tMax - tMin, 1) * iw;
+  ctx.strokeStyle = "#243147"; ctx.fillStyle = "#8291a8"; ctx.font = "10px monospace"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 2; i++) {
+    const y = padL.t + ih * i / 2;
+    ctx.beginPath(); ctx.moveTo(padL.l, y); ctx.lineTo(W - padL.r, y); ctx.stroke();
+    ctx.fillText(def.yFmt(hi - span * i / 2), 3, y + 3);
+  }
+  const line = (arr, color) => {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < arr.length; i++) {
+      const v = arr[i];
+      if (v == null) { started = false; continue; }
+      const x = X(TPS.t[i]), y = Y(v);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    // точки запросов — видны отдельные запуски
+    ctx.fillStyle = color;
+    for (let i = 0; i < arr.length; i++) if (arr[i] != null) { ctx.beginPath(); ctx.arc(X(TPS.t[i]), Y(arr[i]), 2.2, 0, 7); ctx.fill(); }
+  };
+  line(TPS.o, COL.driver); line(TPS.p, COL.strata);
 }
 
-function drawVram() {
-  const cv = $("ch-vram"); const { ctx, W, H } = setupCanvas(cv, 220);
-  const [lo, hi] = autoScale(HIST.vramD.concat(HIST.vramS), 1);
-  const fr = frame(ctx, W, H, { l: 46, r: 12, t: 10, b: 18 }, lo, hi, v => fmt(v, 1) + " GiB");
-  series(ctx, fr, HIST.vramD, "#3ed0c4", 2);
-  series(ctx, fr, HIST.vramS, "#6fa8ff", 1.6);
+function setup(cv, cssH) {
+  const dpr = window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  const W = cv.clientWidth || 300;
+  cv.width = Math.round(W * dpr);
+  cv.height = Math.round(cssH * dpr);
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, cssH);
+  return { ctx, W, h: cssH };
 }
 
-function drawLoad() {
-  const cv = $("ch-load"); const { ctx, W, H } = setupCanvas(cv, 220);
-  const fr = frame(ctx, W, H, { l: 40, r: 12, t: 10, b: 18 }, 0, 100, v => fmt(v, 0) + "%");
-  series(ctx, fr, HIST.loadD, "#3ed0c4", 2);
-  series(ctx, fr, HIST.loadS, "#6fa8ff", 1.6);
+function draw(def) {
+  const cv = $("ch-" + def.id);
+  if (def.special === "tps") return drawTps(cv, def);
+  const { ctx, W, h } = setup(cv, 96);
+  const pad = { l: 34, r: 8, t: 6, b: 14 };
+  const iw = W - pad.l - pad.r, ih = h - pad.t - pad.b;
+  let lo, hi;
+  if (def.fixed) { [lo, hi] = def.fixed; }
+  else {
+    const vals = [];
+    for (const [k] of def.keys) for (const v of H[k]) if (v != null) vals.push(v);
+    if (!vals.length) { lo = 0; hi = 1; }
+    else {
+      lo = Math.min(...vals); hi = Math.max(...vals);
+      if (hi - lo < def.minSpan) { const c = (lo + hi) / 2; lo = c - def.minSpan / 2; hi = c + def.minSpan / 2; }
+      const p = (hi - lo) * 0.1; lo -= p; hi += p;
+      lo = Math.max(lo, 0);  // скорость/нагрузка/температура не бывают отрицательными
+    }
+  }
+  const span = hi - lo || 1;
+  const Y = v => pad.t + ih - ((v - lo) / span) * ih;
+  const tMin = H.t[0] || 0, tMax = H.t[H.t.length - 1] || 1;
+  const X = t => pad.l + (t - tMin) / Math.max(tMax - tMin, 1) * iw;
+  ctx.strokeStyle = "#243147"; ctx.fillStyle = "#8291a8";
+  ctx.font = "10px monospace"; ctx.lineWidth = 1;
+  for (let i = 0; i <= 2; i++) {
+    const y = pad.t + ih * i / 2;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
+    ctx.fillText(def.yFmt(hi - span * i / 2), 3, y + 3);
+  }
+  if (H.t.length > 1) {
+    ctx.fillText(new Date(tMax * 1000).toLocaleTimeString(), W - pad.r - 56, h - 3);
+  }
+  for (const [k, color] of def.keys) {
+    ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < H[k].length; i++) {
+      const v = H[k][i];
+      if (v == null) { started = false; continue; }
+      const x = X(H.t[i]), y = Y(v);
+      if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
 }
+function drawAll() { for (const d of CHARTS) draw(d); }
 
-function drawMem() {
-  const cv = $("ch-mem"); const { ctx, W, H } = setupCanvas(cv, 220);
-  const [lo, hi] = autoScale(HIST.ramU.concat(HIST.ramT), 2);
-  const fr = frame(ctx, W, H, { l: 46, r: 12, t: 10, b: 18 }, lo, hi, v => fmt(v, 1) + " GiB");
-  series(ctx, fr, HIST.ramT, "#243147", 3);          // total — тихая база
-  series(ctx, fr, HIST.ramU, "#6fa8ff", 2);
-}
-
-function drawAll() { drawVram(); drawLoad(); drawMem(); }
-
-// ---------- рендер блоков ----------
+// ---------- рендер ----------
 function card(label, value, unit, sub, cls) {
   return `<div class="card ${cls || ""}">
     <div class="label">${label}</div>
@@ -141,71 +198,52 @@ function render(d) {
   const s = d.strata || {};
   const c = d.cpu || {}, m = d.mem || {}, dk = d.disk || {}, nt = d.net || {};
   const vUsed = g.vram_used != null ? g.vram_used / GIB : null;
-  const vTotal = g.vram_total != null ? g.vram_total / GIB : null;
-  const vFree = (vUsed != null && vTotal != null) ? vTotal - vUsed : null;
+  const vFree = (vUsed != null && g.vram_total != null) ? g.vram_total / GIB - vUsed : null;
+  const ok = s.ok && !s.stale;
 
-  $("gpu-src").textContent = g.name ? g.name.replace(/Advanced Micro Devices, Inc\. \[AMD\/ATI\] /, "") : "GPU не обнаружен";
-  const load = g.gpu_busy_pct;
-  const tempCls = g.temp_c == null ? "" : g.temp_c >= 80 ? "crit" : g.temp_c >= 70 ? "warn" : "";
-  const pwrCls = (g.power_w != null && g.power_limit_w) ? (g.power_w / g.power_limit_w > 0.95 ? "warn" : "") : "";
-  $("gpu-cards").innerHTML = [
-    card("GPU Load", fmt(load, 0), "%", `driver · Strata ${fmt(s.load_pct, 0)}%`, load == null ? "" : load > 95 ? "warn" : ""),
-    card("VRAM", fmt(vUsed, 2), "GiB", `free ${fmt(vFree, 2)} GiB (driver) · Strata ${fmt(s.mem_used_gb, 2)} GiB`),
-    card("Temperature", fmt(g.temp_c, 0), "°C", "hwmon amdgpu", tempCls),
-    card("Power", fmt(g.power_w, 0), "W", `limit ${fmt(g.power_limit_w, 0)} W · fan ${fmt(g.fan_rpm, 0)} RPM`, pwrCls),
+  $("cards").innerHTML = [
+    card("GPU Load", fmt(g.gpu_busy_pct, 0), "%", `Strata ${fmt(s.load_pct, 0)}%`, "fast"),
+    card("CPU Load", fmt(c.load_pct, 0), "%", `${fmt(c.freq_mhz, 0)} MHz`, "fast"),
+    card("Output TPS", ok ? fmt(s.output_tps, 1) : "N/A", "tok/s", ok ? "фаза: " + (s.phase || "—") : "источник N/A", "fast"),
+    card("Prefill TPS", ok ? fmt(s.prompt_tps, 1) : "N/A", "tok/s", "prompt processing", "fast"),
+    card("GPU Power", fmt(g.power_w, 0), "W", `limit ${fmt(g.power_limit_w, 0)} W`, "slow"),
+    card("GPU Temp", fmt(g.temp_c, 0), "°C", g.temp_c >= 70 ? "нагрев" : "норма", g.temp_c >= 80 ? "crit" : g.temp_c >= 70 ? "warn" : "slow"),
   ].join("");
 
-  // LLM Performance
-  const ok = s.ok && !s.stale;
-  const pTps = ok ? s.prompt_tps : null;
-  const oTps = ok ? s.output_tps : null;
-  const statNote = !s.ok ? "источник недоступен" : s.stale ? "данные устарели" : (s.phase ? "фаза: " + s.phase : "");
-  $("stat-prefill").className = "stat prefill" + (pTps == null ? " na" : "");
-  $("stat-prefill").innerHTML = `<div class="label">Prefill · prompt processing</div>
-    <div class="value">${fmt(pTps, 1)}<span class="unit">tok/s</span></div>
-    <div class="note">${statNote}</div>`;
-  $("stat-output").className = "stat output" + (oTps == null ? " na" : "");
-  $("stat-output").innerHTML = `<div class="label">Generation · output</div>
-    <div class="value">${fmt(oTps, 1)}<span class="unit">tok/s</span></div>
-    <div class="note">${statNote}</div>`;
-  const q = s.queue || {};
-  const engCls = s.engine_status === "running" ? "" : "warn";
-  $("llm-engine").innerHTML = [
-    ["Engine", s.engine_status || "N/A", engCls],
-    ["Phase", s.phase || "N/A", ""],
-    ["Queue", q.running != null ? `${q.running} run / ${q.waiting} wait` : "N/A", ""],
-    ["Context", s.ctx_used != null && s.ctx_max ? `${fmt(s.ctx_used, 0)} / ${fmt(s.ctx_max, 0)} tok` : "N/A", ""],
-  ].map(([k, v, cls]) => `<div class="row"><span class="k">${k}</span><span class="v ${cls}">${v}</span></div>`).join("");
-
-  // readouts
-  $("ro-vram").textContent = `used ${fmt(vUsed, 2)} GiB · free ${fmt(vFree, 2)} GiB`;
-  $("ro-load").textContent = `driver ${fmt(load, 0)}% · Strata ${fmt(s.load_pct, 0)}%`;
+  $("ro-load").textContent = `${fmt(g.gpu_busy_pct, 0)}% / ${fmt(s.load_pct, 0)}%`;
+  $("ro-pwr").textContent = `GPU ${fmt(g.power_w, 0)} W · CPU ${fmt((d.rapl || {}).cpu_power_w, 0)} W · System (estimated) ${fmt((d.rapl || {}).sys_est_w, 0)} W ×${fmt((d.rapl || {}).factor, 2)}`;
+  const tstat = arr => {
+    const v = arr.filter(x => x != null);
+    if (!v.length) return null;
+    const avg = v.reduce((a, b) => a + b, 0) / v.length;
+    return { avg, min: Math.min(...v), max: Math.max(...v) };
+  };
+  const ds = tstat(TPS.o), ps = tstat(TPS.p);
+  const fs = (st, d) => st ? `avg ${fmt(st.avg, d)} · min ${fmt(st.min, d)} · max ${fmt(st.max, d)}` : "N/A";
+  $("ro-tps").textContent = `decode ${fs(ds, 1)} · prefill ${fs(ps, 1)}`;
+  $("ro-temp").textContent = `${fmt(g.temp_c, 0)} °C`;
+  $("ro-vram").textContent = `${fmt(vUsed, 2)} / free ${fmt(vFree, 2)} GiB`;
   $("ro-mem").textContent = `${fmt(m.ram_used, 1)} / ${fmt(m.ram_total, 1)} GiB`;
 
-  // легенды
-  const legend = (el, items) => $(el).innerHTML = items.map(([n, col]) =>
-    `<span class="item"><span class="swatch" style="background:${col}"></span>${n}</span>`).join("");
-  legend("lg-vram", [["VRAM used — driver", "#3ed0c4"], ["VRAM used — Strata", "#6fa8ff"]]);
-  legend("lg-load", [["driver", "#3ed0c4"], ["Strata", "#6fa8ff"]]);
-  legend("lg-mem", [["RAM used", "#6fa8ff"], ["RAM total", "#243147"]]);
+  for (const def of CHARTS) {
+    $("lg-" + def.id).innerHTML = def.legend.map(([n, col]) =>
+      `<span class="item"><span class="swatch" style="background:${col}"></span>${n}</span>`).join("");
+  }
 
-  // System
   const sys = [
-    ["CPU", `${fmt(c.load_pct, 0)}%`, `${fmt(c.freq_mhz, 0)} MHz · ${fmt(c.temp_c, 0)}°C`],
-    ["RAM", `${fmt(m.ram_used, 1)} GiB`, `из ${fmt(m.ram_total, 1)} GiB`],
-    ["Swap", `${fmt(m.swap_used, 1)} GiB`, `из ${fmt(m.swap_total, 1)} GiB`],
-    ["Disk I/O", `${fmt(dk.read_mbs, 1)} / ${fmt(dk.write_mbs, 1)} MB/s`, "read / write"],
-    ["Net", `${fmt(nt.rx_mbs, 2)} / ${fmt(nt.tx_mbs, 2)} MB/s`, "rx / tx"],
+    ["Disk", `${fmt(dk.read_mbs, 1)}/${fmt(dk.write_mbs, 1)} MB/s`, ""],
+    ["Net", `${fmt(nt.rx_mbs, 2)}/${fmt(nt.tx_mbs, 2)} MB/s`, ""],
+    ["Swap", `${fmt(m.swap_used, 1)}/${fmt(m.swap_total, 1)} GiB`, ""],
+    ["RAM free", `${fmt(m.ram_available, 1)} GiB`, ""],
     ["Uptime", d.uptime != null ? fmt(d.uptime / 3600, 1) + " h" : "N/A", ""],
+    ["Engine", s.engine_status || "N/A", ""],
+    ["Queue", s.queue ? `${s.queue.running}/${s.queue.waiting}` : "N/A", ""],
+    ["Ctx", s.ctx_used != null && s.ctx_max ? `${fmt(s.ctx_used, 0)}/${fmt(s.ctx_max, 0)}` : "N/A", ""],
+    ["Estimated Energy", (d.rapl || {}).energy_wh != null ? fmt(d.rapl.energy_wh, 1) + " Wh" : "N/A", ""],
   ];
-  $("sys-row").innerHTML = sys.map(([k, v, sub]) =>
-    `<div class="sysitem"><span class="k">${k}</span><span class="v">${v}</span><span class="k">${sub}</span></div>`).join("");
+  $("sys-row").innerHTML = sys.map(([k, v]) =>
+    `<div class="sysitem"><span class="k">${k}</span><span class="v">${v}</span></div>`).join("");
 
-  // статус-пилюли
-  const app = $("pill-app");
-  app.textContent = d.errors && d.errors.length ? "ошибки источников" : "app ok";
-  app.className = "pill " + (d.errors && d.errors.length ? "warn" : "ok");
-  $("pill-db").textContent = "DB ok"; $("pill-db").className = "pill ok";
   const st = $("pill-strata");
   st.textContent = !s.ok ? "Strata N/A" : s.stale ? "Strata stale" : "Strata ok";
   st.className = "pill " + (!s.ok ? "bad" : s.stale ? "warn" : "ok");
@@ -213,17 +251,31 @@ function render(d) {
 }
 
 async function tick() {
-  if (busy) return;                 // не допускаем наложения запросов
+  if (busy) return;
   busy = true;
   try {
     const d = await (await fetch("/api/current")).json();
     render(d);
-    pushPoint(d.ts, pointFromCurrent(d));
+    push(d.ts, fromCurrent(d));
+    const s = d.strata || {};
+    if (s.ok && !s.stale && s.output_tps != null) {
+      TPS.t.push(d.ts); TPS.o.push(s.output_tps); TPS.p.push(s.prompt_tps);
+      for (const k of Object.keys(TPS)) if (TPS[k].length > MAX_POINTS) TPS[k].shift();
+    }
     drawAll();
   } catch (e) {
     const st = $("pill-strata"); st.textContent = "offline"; st.className = "pill bad";
   } finally { busy = false; }
 }
 
-seedHistory().then(() => { tick(); setInterval(tick, 1000); });
+$("ranges").addEventListener("click", e => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  rangeSec = parseInt(b.dataset.range, 10);
+  for (const x of $("ranges").children) x.classList.toggle("on", x === b);
+  seed(rangeSec);
+});
+
+for (const x of $("ranges").children) x.classList.toggle("on", parseInt(x.dataset.range, 10) === rangeSec);
+seed(rangeSec).then(() => { tick(); setInterval(tick, 1000); });
 window.addEventListener("resize", drawAll);

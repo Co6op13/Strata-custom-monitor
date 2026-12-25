@@ -7,6 +7,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import datetime
+
 import collectors
 import db as dbmod
 
@@ -26,25 +28,42 @@ PREV = {}
 
 def strata_loop():
     """Отдельный поток: опрос Strata каждые 2 с, тайм-аут не блокирует системный сбор."""
+    seen = DB.known_request_ids()
     while True:
-        s = collectors.read_strata()
-        now = time.time()
-        prev_ok = STATE["strata_ok"]
-        prev_engine = (STATE["strata"] or {}).get("engine", {}).get("status")
-        if s is None:
-            STATE["strata"] = None
-            STATE["strata_ok"] = False
-            if prev_ok:  # событие только на переходе ok -> fail
-                DB.add_event("strata_unavailable", "Strata /api/monitor недоступен")
-        else:
-            STATE["strata"] = s
-            STATE["strata_ok"] = True
-            STATE["strata_last_ts"] = now
-            if not prev_ok:
-                DB.add_event("strata_available", "Strata /api/monitor снова доступен")
-            eng = s.get("engine", {}).get("status")
-            if eng != prev_engine and prev_engine is not None:
-                DB.add_event("engine_status", "%s -> %s" % (prev_engine, eng))
+        try:
+            s = collectors.read_strata()
+            now = time.time()
+            prev_ok = STATE["strata_ok"]
+            prev_engine = (STATE["strata"] or {}).get("engine", {}).get("status")
+            if s is None:
+                STATE["strata"] = None
+                STATE["strata_ok"] = False
+                if prev_ok:  # событие только на переходе ok -> fail
+                    DB.add_event("strata_unavailable", "Strata /api/monitor недоступен")
+            else:
+                STATE["strata"] = s
+                STATE["strata_ok"] = True
+                STATE["strata_last_ts"] = now
+                if not prev_ok:
+                    DB.add_event("strata_available", "Strata /api/monitor снова доступен")
+                eng = s.get("engine", {}).get("status")
+                if eng != prev_engine and prev_engine is not None:
+                    DB.add_event("engine_status", "%s -> %s" % (prev_engine, eng))
+                for r in s.get("requests", []):
+                    rid = r.get("id")
+                    if not rid:
+                        continue
+                    try:
+                        ts = int(datetime.datetime.fromisoformat(
+                            r["at"].replace("Z", "+00:00")).timestamp())
+                    except Exception:
+                        ts = int(time.time())
+                    DB.add_request({"id": rid, "ts": ts, "model": r.get("model"),
+                                    "tokens_in": r.get("tokens_in"), "tokens_out": r.get("tokens_out"),
+                                    "tps": r.get("tps"), "prompt_tps": r.get("prompt_tps"),
+                                    "duration_ms": r.get("duration_ms"), "state": r.get("state")})
+        except Exception:
+            pass  # сбой одного опроса Strata не убивает поток
         time.sleep(2)
 
 
@@ -79,6 +98,29 @@ def tick():
     STATE["uptime"] = _safe(collectors.read_uptime) or STATE["uptime"]
     STATE["disk_free"] = _safe(collectors.read_disk_free) or STATE["disk_free"]
 
+    # RAPL: CPU package power + оценённая энергия системы (коэффициент в конфиге/БД)
+    prev_r = STATE.get("rapl_prev")
+    e = _safe(collectors.read_rapl_energy_uj)
+    cpu_pwr = None
+    if e is not None and prev_r and prev_r.get("uj") is not None:
+        d_e = e - prev_r["uj"]
+        if d_e >= 0:  # отрицательная дельта = перезапуск счётчика, пропуск
+            cpu_pwr = round(d_e / 1e6 / max(now - prev_r["t"], 0.001), 1)
+    STATE["rapl_prev"] = {"uj": e, "t": now} if e is not None else prev_r
+    gpu_w = STATE["gpus"][0].get("power_w") if STATE["gpus"] else None
+    factor = STATE.get("power_factor", 1.2)
+    est = None
+    if cpu_pwr is not None and gpu_w is not None:
+        est = round((cpu_pwr + gpu_w) * factor, 1)
+        dt = max(now - STATE.get("last_energy_t", now), 0)
+        STATE["energy_wh"] = STATE.get("energy_wh", 0.0) + est * dt / 3600
+    STATE["last_energy_t"] = now
+    STATE["rapl"] = {"cpu_power_w": cpu_pwr, "gpu_power_w": gpu_w,
+                     "sys_est_w": est, "energy_wh": round(STATE.get("energy_wh", 0.0), 3),
+                     "factor": factor}
+    if int(now) % 10 == 0:
+        DB.set_meta("energy_wh", round(STATE.get("energy_wh", 0.0), 3))
+
     s = STATE["strata"] or {}
     # строка телеметрии (итерация 1: GPU driver + CPU/RAM)
     g = STATE["gpus"][0] if STATE["gpus"] else {}
@@ -102,6 +144,7 @@ def tick():
         "swap_used": STATE["mem"].get("swap_used"), "swap_total": STATE["mem"].get("swap_total"),
         "disk_read": STATE["disk"].get("read_mbs"), "disk_write": STATE["disk"].get("write_mbs"),
         "net_rx": STATE["net"].get("rx_mbs"), "net_tx": STATE["net"].get("tx_mbs"),
+        "cpu_power_w": cpu_pwr,
         "output_tps": s.get("output_tps"), "prompt_tps": s.get("prompt_tps"),
         "ctx_used": s.get("ctx_used"), "ctx_max": s.get("ctx_max"),
     }
@@ -145,6 +188,7 @@ def current_payload():
             "source": sg.get("source"),
         },
         "errors": STATE["errors"][-5:],
+        "rapl": STATE.get("rapl"),
         "db_rows": None,
     }
     return out
@@ -163,6 +207,21 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def do_POST(self):
+        u = urlparse(self.path)
+        if u.path == "/api/settings":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+                f = float(body.get("power_factor"))
+                if 0.5 <= f <= 3.0:
+                    STATE["power_factor"] = f
+                    DB.set_meta("power_factor", f)
+                    return self._send(200, {"ok": True, "power_factor": f})
+            except Exception:
+                pass
+            return self._send(400, {"error": "invalid power_factor"})
+        return self._send(404, {"error": "not found"})
+
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/api/current":
@@ -173,6 +232,12 @@ class Handler(BaseHTTPRequestHandler):
             limit = int(q.get("limit", ["20000"])[0])
             rows = DB.history(int(time.time()) - rng, limit)
             return self._send(200, rows)
+        if u.path == "/api/requests":
+            q = parse_qs(u.query)
+            rng = int(q.get("range", ["3600"])[0])
+            return self._send(200, DB.requests(int(time.time()) - rng))
+        if u.path == "/api/settings" and self.command == "GET":
+            return self._send(200, {"power_factor": STATE.get("power_factor", 1.2)})
         if u.path == "/api/health":
             return self._send(200, {"ok": True, "uptime": time.time() - STATE["started"],
                                     "db_rows": DB.count(), "strata": STATE["strata"] is not None})
@@ -187,7 +252,13 @@ class Handler(BaseHTTPRequestHandler):
     def _file(self, path, ctype):
         try:
             with open(path, "rb") as f:
-                return self._send(200, f.read(), ctype)
+                data = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
         except OSError:
             return self._send(404, {"error": "not found"})
 
@@ -195,6 +266,11 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     port = int(os.environ.get("MONITOR_PORT", "8792"))
     DB.set_meta("started", int(time.time()))
+    try:
+        STATE["power_factor"] = float(DB.get_meta("power_factor", "1.2"))
+        STATE["energy_wh"] = float(DB.get_meta("energy_wh", "0"))
+    except ValueError:
+        STATE["power_factor"] = 1.2
     threading.Thread(target=strata_loop, daemon=True).start()
     threading.Thread(target=loop, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", port), Handler)

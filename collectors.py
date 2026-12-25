@@ -229,6 +229,18 @@ def read_uptime():
     return float(raw.split()[0]) if raw else None
 
 
+def read_rapl_energy_uj():
+    """CPU package energy (µJ) через минимальное sudoers-право (только cat energy_uj)."""
+    import subprocess
+    try:
+        out = subprocess.run(
+            ["sudo", "-n", "cat", "/sys/class/powercap/intel-rapl:0/energy_uj"],
+            capture_output=True, text=True, timeout=3).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except Exception:
+        return None
+
+
 def read_disk_free():
     out = {}
     raw = read_file("/proc/self/mounts")

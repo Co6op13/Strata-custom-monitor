@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS configs(
 CREATE TABLE IF NOT EXISTS events(
   ts INTEGER, kind TEXT, detail TEXT
 );
+CREATE TABLE IF NOT EXISTS llm_requests(
+  id TEXT PRIMARY KEY, ts INTEGER, model TEXT,
+  tokens_in INT, tokens_out INT, tps REAL, prompt_tps REAL,
+  duration_ms INT, state TEXT
+);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 """
 
@@ -44,6 +49,7 @@ class DB:
         with self.lock:
             self.conn.executescript(SCHEMA)
             self.conn.commit()
+        self.add_column("telemetry", "cpu_power_w", "REAL")
         self._buf = []
         self._last_flush = time.time()
 
@@ -101,7 +107,38 @@ class DB:
                               (instance_id, int(time.time()), json.dumps(args, ensure_ascii=False), path))
             self.conn.commit()
 
+    def add_request(self, r):
+        with self.lock:
+            self.conn.execute(
+                """INSERT INTO llm_requests(id,ts,model,tokens_in,tokens_out,tps,prompt_tps,duration_ms,state)
+                   VALUES(?,?,?,?,?,?,?,?,?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     state=excluded.state,
+                     tps=COALESCE(excluded.tps, llm_requests.tps),
+                     prompt_tps=COALESCE(excluded.prompt_tps, llm_requests.prompt_tps),
+                     tokens_in=COALESCE(excluded.tokens_in, llm_requests.tokens_in),
+                     tokens_out=COALESCE(excluded.tokens_out, llm_requests.tokens_out),
+                     duration_ms=COALESCE(excluded.duration_ms, llm_requests.duration_ms)""",
+                (r["id"], r["ts"], r["model"], r["tokens_in"], r["tokens_out"],
+                 r["tps"], r["prompt_tps"], r["duration_ms"], r["state"]))
+            self.conn.commit()
+
+    def requests(self, since_ts, limit=5000):
+        with self.lock:
+            cur = self.conn.execute(
+                "SELECT * FROM llm_requests WHERE ts>=? ORDER BY ts LIMIT ?", (since_ts, limit))
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    def known_request_ids(self):
+        with self.lock:
+            return {row[0] for row in self.conn.execute("SELECT id FROM llm_requests")}
+
     def add_event(self, kind, detail):
+        with self.lock:
+            self.conn.execute("INSERT INTO events(ts,kind,detail) VALUES(?,?,?)",
+                              (int(time.time()), kind, detail))
+            self.conn.commit()
         with self.lock:
             self.conn.execute("INSERT INTO events(ts,kind,detail) VALUES(?,?,?)",
                               (int(time.time()), kind, detail))
@@ -111,6 +148,20 @@ class DB:
         with self.lock:
             self.conn.execute("INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)", (k, str(v)))
             self.conn.commit()
+
+    def get_meta(self, k, default=None):
+        with self.lock:
+            row = self.conn.execute("SELECT v FROM meta WHERE k=?", (k,)).fetchone()
+            return row[0] if row else default
+
+    def add_column(self, table, col, decl):
+        """Аддитивная миграция: только ADD COLUMN, ничего не удаляет."""
+        with self.lock:
+            try:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+                self.conn.commit()
+            except sqlite3.OperationalError:
+                pass  # колонка уже есть
 
     def history(self, since_ts, limit=20000):
         with self.lock:
