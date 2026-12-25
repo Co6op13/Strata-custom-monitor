@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>strata-monitor</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="title">strata<span class="accent">-monitor</span></div>
+  <div class="meta">
+    <span id="server-state" class="badge">…</span>
+    <span id="db-state" class="badge">DB …</span>
+    <span id="updated" class="badge">—</span>
+  </div>
+</header>
+
+<main>
+  <section class="cards" id="cards"></section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>VRAM &amp; GPU Load</h2>
+      <span class="hint">драйвер (sysfs) · Strata</span>
+    </div>
+    <canvas id="chart" height="260"></canvas>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
